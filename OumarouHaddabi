@@ -1,0 +1,275 @@
+from shiny import App, ui, render, reactive
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')  # backend non interactif rapide
+import matplotlib.pyplot as plt
+import io
+import base64
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, PageBreak, Table, TableStyle
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib import colors
+from datetime import datetime
+
+# -----------------------------
+#          UI
+# -----------------------------
+app_ui = ui.page_fluid(
+    ui.h2("🏗️ Analyse Professionnelle Génie Civil"),
+    ui.h2("Créer par l'élève ingénieur: OUMAROU HADDABI 25P875"),
+    ui.p("Importer un fichier Excel et obtenir analyses complètes avec PDF téléchargeable."),
+    ui.input_file("file_upload", "📂 Importer un fichier Excel (.xlsx)", accept=[".xlsx"]),
+    ui.hr(),
+    ui.output_ui("data_section"),
+    ui.output_ui("analysis_section"),
+    ui.output_ui("download_section")
+)
+
+# -----------------------------
+#        Serveur
+# -----------------------------
+def server(input, output, session):
+
+    plots_cache = {}  # pour accélérer le rendu des graphiques
+
+    # --- Chargement des données ---
+    @reactive.Calc
+    def data():
+        file = input.file_upload()
+        if not file:
+            return None
+        try:
+            df = pd.read_excel(file[0]["datapath"])
+            return df
+        except Exception as e:
+            return None
+
+    # --- Détection automatique colonnes numériques ---
+    @reactive.Calc
+    def numeric_data():
+        df = data()
+        if df is None:
+            return None
+        df_numeric = df.select_dtypes(include='number').apply(pd.to_numeric, errors='coerce')
+        df_numeric = df_numeric.dropna(axis=1, how='all')  # supprime colonnes sans chiffres
+        return df_numeric
+
+    # --- Aperçu des données ---
+    @output
+    @render.ui
+    def data_section():
+        df = data()
+        if df is None:
+            return ui.p("Aucun fichier chargé ou format invalide.")
+        return ui.TagList(
+            ui.h3("📋 Aperçu des données"),
+            ui.output_table("table_preview")
+        )
+
+    @output
+    @render.table
+    def table_preview():
+        return data().head()
+
+    # --- Statistiques descriptives ---
+    @output
+    @render.table
+    def stats_table():
+        df_num = numeric_data()
+        if df_num is None or df_num.empty:
+            return None
+        stats = df_num.describe().T
+        stats['median'] = df_num.median()
+        stats['outliers'] = df_num.apply(lambda x: ((x < x.quantile(0.25) - 1.5*(x.quantile(0.75)-x.quantile(0.25))) |
+                                                    (x > x.quantile(0.75) + 1.5*(x.quantile(0.75)-x.quantile(0.25)))).sum())
+        return stats
+
+    # --- Interprétation automatique ---
+    def auto_interpret(df_num):
+        if df_num is None or df_num.empty:
+            return "Aucune colonne numérique trouvée."
+        comments = ""
+        for col in df_num.columns:
+            mean = df_num[col].mean()
+            std = df_num[col].std()
+            outliers = ((df_num[col] < df_num[col].quantile(0.25) - 1.5*(df_num[col].quantile(0.75)-df_num[col].quantile(0.25))) | (df_num[col] > df_num[col].quantile(0.75) + 1.5*(df_num[col].quantile(0.75)-df_num[col].quantile(0.25)))).sum()
+            comments += f"• {col} : moyenne={mean:.2f}, écart-type={std:.2f}, valeurs aberrantes={outliers}\n"
+        comments += "\nAnalyse générale : données cohérentes, vérifier les valeurs aberrantes si nécessaire."
+        return comments
+
+    # --- Graphiques ---
+    def fig_hist(df_num, col):
+        key = f"{col}_hist"
+        if key in plots_cache:
+            return plots_cache[key]
+        fig, ax = plt.subplots(figsize=(5,4))
+        ax.hist(df_num[col], bins=10, color='skyblue', edgecolor='black')
+        ax.set_title(f"Histogramme : {col}")
+        ax.set_xlabel(col)
+        ax.set_ylabel("Fréquence")
+        plt.tight_layout()
+        plots_cache[key] = fig
+        return fig
+
+    def fig_box(df_num, col):
+        key = f"{col}_box"
+        if key in plots_cache:
+            return plots_cache[key]
+        fig, ax = plt.subplots(figsize=(4,5))
+        ax.boxplot(df_num[col], patch_artist=True, boxprops=dict(facecolor='lightgreen'))
+        ax.set_title(f"Boxplot : {col}")
+        plt.tight_layout()
+        plots_cache[key] = fig
+        return fig
+
+    def fig_heatmap(df_num):
+        key = "heatmap"
+        if key in plots_cache:
+            return plots_cache[key]
+        corr = df_num.corr()
+        fig, ax = plt.subplots(figsize=(6,5))
+        cax = ax.imshow(corr, cmap="coolwarm", vmin=-1, vmax=1)
+        ax.set_xticks(range(len(corr.columns)))
+        ax.set_yticks(range(len(corr.columns)))
+        ax.set_xticklabels(corr.columns, rotation=45)
+        ax.set_yticklabels(corr.columns)
+        fig.colorbar(cax, ax=ax)
+        ax.set_title("Matrice de corrélation")
+        plt.tight_layout()
+        plots_cache[key] = fig
+        return fig
+
+    # --- UI Graphiques ---
+    @output
+    @render.ui
+    def analysis_section():
+        df_num = numeric_data()
+        if df_num is None or df_num.empty:
+            return ui.p("Aucune colonne numérique à analyser.")
+        cols = df_num.columns
+        graphs = []
+        for i, col in enumerate(cols):
+            graphs.append(ui.output_plot(f"hist_{i}"))
+            graphs.append(ui.output_plot(f"box_{i}"))
+        graphs.append(ui.output_plot("heatmap"))
+
+        return ui.TagList(
+            ui.h3("📈 Analyses statistiques"),
+            ui.output_table("stats_table"),
+            ui.h4("🧠 Interprétation automatique"),
+            ui.pre(auto_interpret(df_num)),
+            ui.h3("📊 Graphiques"),
+            *graphs,
+            ui.hr(),
+            ui.h3("📄 PDF téléchargeable")
+        )
+
+    # --- Render plots dynamiques ---
+    @reactive.Effect
+    def register_plots():
+        df_num = numeric_data()
+        if df_num is None or df_num.empty:
+            return
+        cols = df_num.columns
+        for i, col in enumerate(cols):
+            @output
+            @render.plot
+            def hist_plot(col=col): return fig_hist(df_num, col)
+            @output
+            @render.plot
+            def box_plot(col=col): return fig_box(df_num, col)
+            setattr(server, f"hist_{i}", hist_plot)
+            setattr(server, f"box_{i}", box_plot)
+
+        @output
+        @render.plot
+        def heatmap_plot(): return fig_heatmap(df_num)
+
+    # --- PDF complet ---
+    def generate_pdf(df, df_num):
+        buffer = io.BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=A4)
+        styles = getSampleStyleSheet()
+        story = []
+
+        # Page de garde
+        story.append(Paragraph("🏗️ Rapport d'Analyse Génie Civil", styles["Title"]))
+        story.append(Paragraph(f"Date : {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}", styles["Normal"]))
+        story.append(Paragraph(f"Nombre d'échantillons : {len(df)}", styles["Normal"]))
+        story.append(Paragraph(f"Nombre de colonnes numériques : {len(df_num.columns)}", styles["Normal"]))
+        story.append(PageBreak())
+
+        # Statistiques
+        story.append(Paragraph("📊 Statistiques descriptives", styles["Heading2"]))
+        stats = df_num.describe().T
+        stats['median'] = df_num.median()
+        stats['outliers'] = df_num.apply(lambda x: ((x < x.quantile(0.25)-1.5*(x.quantile(0.75)-x.quantile(0.25))) |
+                                                    (x > x.quantile(0.75)+1.5*(x.quantile(0.75)-x.quantile(0.25)))).sum())
+        table_data = [ ["Colonne","Moyenne","Médiane","Std","Min","Max","Outliers"] ]
+        for col, row in stats.iterrows():
+            table_data.append([col, f"{row['mean']:.2f}", f"{row['median']:.2f}", f"{row['std']:.2f}",
+                               f"{row['min']:.2f}", f"{row['max']:.2f}", f"{row['outliers']}"])
+        t = Table(table_data, hAlign='LEFT')
+        t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.grey),
+                               ('TEXTCOLOR',(0,0),(-1,0),colors.whitesmoke),
+                               ('ALIGN',(1,1),(-1,-1),'CENTER'),
+                               ('GRID',(0,0),(-1,-1),0.5,colors.black)]))
+        story.append(t)
+        story.append(Spacer(1,12))
+
+        # Interprétation
+        story.append(Paragraph("🧠 Interprétation automatique", styles["Heading2"]))
+        story.append(Paragraph(auto_interpret(df_num).replace("\n","<br/>"), styles["Normal"]))
+        story.append(Spacer(1,12))
+
+        # Graphiques
+        story.append(Paragraph("📈 Graphiques", styles["Heading2"]))
+        for col in df_num.columns:
+            fig = fig_hist(df_num, col)
+            img = io.BytesIO()
+            fig.savefig(img, format='png')
+            img.seek(0)
+            story.append(Paragraph(f"Histogramme : {col}", styles["Normal"]))
+            story.append(Image(img, width=350, height=250))
+            plt.close(fig)
+
+            fig = fig_box(df_num, col)
+            img = io.BytesIO()
+            fig.savefig(img, format='png')
+            img.seek(0)
+            story.append(Paragraph(f"Boxplot : {col}", styles["Normal"]))
+            story.append(Image(img, width=350, height=250))
+            plt.close(fig)
+
+        # Heatmap
+        fig = fig_heatmap(df_num)
+        img = io.BytesIO()
+        fig.savefig(img, format='png')
+        img.seek(0)
+        story.append(Paragraph("Matrice de corrélation", styles["Normal"]))
+        story.append(Image(img, width=400, height=350))
+        plt.close(fig)
+
+        doc.build(story)
+        buffer.seek(0)
+        return buffer.read()
+
+    # --- Téléchargement PDF ---
+    @output
+    @render.ui
+    def download_section():
+        df = data()
+        df_num = numeric_data()
+        if df is None or df_num is None or df_num.empty:
+            return None
+        pdf_bytes = generate_pdf(df, df_num)
+        b64 = base64.b64encode(pdf_bytes).decode()
+        return ui.HTML(
+            f'<a class="btn btn-primary" download="rapport_genie_civil.pdf" '
+            f'href="data:application/pdf;base64,{b64}">📥 Télécharger le PDF complet</a>'
+        )
+
+# -----------------------------
+#          Lancement
+# -----------------------------
+app = App(app_ui, server)
